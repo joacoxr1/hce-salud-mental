@@ -26,21 +26,26 @@ La propuesta consiste en desarrollar una plataforma para gestionar la informaci�
 
 ## 2. Dominio y Alcance (Proceso Clínico)
 
-En el relevamiento, el sistema distingue  **paciente** de la **internación**.
+En el relevamiento, el sistema distingue al **paciente**, la **admisión de guardia** y la **internación**.
 
-Un mismo paciente puede internarse más de una vez. Cada internación se registra de forma independiente, manteniendo la relación con el paciente:
+El paciente llega primero a la guardia, donde un médico lo entrevista y decide si corresponde internarlo. Esa atención se registra siempre como una admisión de guardia, pero solo genera una internación si la decisión fue internar. Si la persona no se interna, no existe ninguna internación.
+
+Un mismo paciente puede ser atendido e internado más de una vez. Cada admisión y cada internación se registra de forma independiente, manteniendo la relación con el paciente:
 
 
     Paciente
-       ├── Internación 1
-       │      ├── Evolución
-       │      ├── Evolución
-       │      └── ...
+       ├── Admisión de guardia 1 (se decide internar)
+       │      └── Internación 1
+       │             ├── Evolución
+       │             ├── Evolución
+       │             └── ...
        │
-       ├── Internación 2
-       │      ├── Evolución
-       │      ├── Evolución
-       │      └── ...
+       ├── Admisión de guardia 2 (se decide no internar)
+       │
+       ├── Admisión de guardia 3 (se decide internar)
+       │      └── Internación 2
+       │             ├── Evolución
+       │             └── ...
        │
        └── ...
 
@@ -48,20 +53,31 @@ Un mismo paciente puede internarse más de una vez. Cada internación se registr
 
 El recorrido principal a cerrar en el prototipo será:
 
-**Admisión (guardia) → Internación (pabellón) → Evolución (tratamiento/enfermería) → Egreso → Consulta histórica**
+**Admisión (guardia) → Internación (pabellón) → Evolución (equipo tratante/enfermería) → Egreso → Consulta histórica**
 
-### Trazabilidad y permisos concretos
+Medicación, permisos de salida y el circuito de consulta a la guardia se desarrollan sobre este recorrido y se consideran prioridad P1 (ver `docs/listado-modulos.md`).
 
-#### Seguridad y auditoría
+### Trazabilidad, consistencia y permisos concretos
 
-El acceso concurrente se resuelve mediante trazabilidad. Cada evolución será un registro que contendrá:
+#### Trazabilidad y auditoría
+
+La trazabilidad permite saber quién realizó cada acción y cuándo. Cada evolución será un registro que contendrá:
 
 - Autor.
 - Fecha y hora.
-- Tipo de profesional.
+- Tipo de evolución (psiquiátrica, psicológica o de enfermería).
 - Información correspondiente a la evolución clínica.
 
 De esta manera, se construye una línea temporal de las acciones realizadas sobre cada internación.
+
+#### Consistencia ante operaciones simultáneas
+
+La consistencia no se resuelve mediante trazabilidad, sino mediante las reglas y transacciones del backend:
+
+- Las evoluciones son registros que solo se agregan (append-only), por lo que dos profesionales pueden evolucionar al mismo tiempo sin sobrescribirse.
+- Las operaciones compuestas son atómicas: registrar el egreso y cambiar el estado de la internación a `DE_ALTA` ocurre en una única transacción, igual que invalidar un diagnóstico o una indicación anterior y crear el nuevo registro.
+- Las operaciones que modifican estado (alta de egreso, modificación o suspensión de indicaciones, corrección de diagnósticos) usan control de concurrencia optimista.
+- Cada internación tiene a lo sumo un egreso, garantizado por la base de datos.
 
 #### Correcciones sin `DELETE`
 
@@ -73,14 +89,18 @@ Toda corrección deberá preservar la trazabilidad mediante:
 - Referencias al registro original.
 - Identificación del usuario que realizó la modificación.
 - Fecha y hora de la modificación.
+- Motivo de la corrección.
 
 ### Roles definidos
 
 | **Rol** | **Responsabilidades** |
 |---|---|
-| **Médico de Guardia** | Define la internación, registra los primeros datos y la medicación inicial. |
-| **Profesional Tratante del Pabellón** | Informa la evolución, diagnostica y decide el alta. |
-| **Enfermería** | Suministra medicación y registra el comportamiento diario. |
+| **Médico de Guardia** | Entrevista al paciente en la guardia, registra los primeros datos y decide si corresponde la internación. No participa del tratamiento posterior, salvo la respuesta a consultas excepcionales de enfermería (P1). |
+| **Equipo Tratante del Pabellón (Psiquiatras y Psicólogos)** | Cada internación es atendida por un equipo. Sus integrantes informan la evolución, diagnostican, indican la medicación (psiquiatras) y deciden el alta. |
+| **Enfermería** | Atiende a todos los pacientes internados del pabellón, sin pacientes asignados. Suministra medicación y registra el comportamiento diario. |
+| **Administrador** | Gestiona usuarios y roles. No accede a información clínica. |
+
+Los permisos detallados por rol y entidad se encuentran en `database/modelo-datos-hce.md`.
 
 ## 3. Stack Tecnológico
 
@@ -102,8 +122,8 @@ Toda corrección deberá preservar la trazabilidad mediante:
 - Autenticación de usuarios.
 - Autorización mediante roles.
 - Contraseñas almacenadas de forma segura.
-- Control de acceso según el tipo de profesional.
-- Registro de acciones relevantes.
+- Control de acceso según el tipo de profesional y, para el equipo tratante, según la pertenencia a la internación.
+- Trazabilidad de las acciones relevantes (autor y fecha en cada registro) y, como P1, bitácora de auditoría.
 - Comunicación mediante HTTPS en el entorno desplegado.
 
 ### Base de datos
@@ -111,13 +131,16 @@ Toda corrección deberá preservar la trazabilidad mediante:
 Se utilizará MySQL para almacenar la información del sistema y mantener las relaciones entre las principales entidades:
 
 - Pacientes.
-- Internaciones.
+- Admisiones de guardia.
+- Internaciones y equipo tratante.
 - Evoluciones.
-- Profesionales.
-- Medicaciones.
-- Antecedentes.
-- Registros de auditoría.
+- Diagnósticos.
+- Profesionales y roles.
+- Indicaciones y administraciones de medicación (P1).
+- Permisos de salida y consultas a la guardia (P1).
+- Registros de auditoría (P1).
 
+Los antecedentes de un paciente no se almacenan como entidad aparte: se obtienen de sus admisiones e internaciones anteriores.
 
 ## 4. Conocimiento del Stack del Equipo
 
@@ -138,43 +161,50 @@ Se utilizará MySQL para almacenar la información del sistema y mantener las re
 
 El proyecto se gestionará mediante Scrum, dividiendo el desarrollo en distintos sprints. Cada sprint tendrá objetivos y funcionalidades definidos, permitiendo organizar el desarrollo de forma progresiva e incorporar nuevas funcionalidades sobre la versión existente del sistema.
 
-### Sprint 1 — Gestión de Pacientes e Internaciones
+El primer sprint entrega un corte vertical ejecutable del recorrido principal, para comprobar que Spring Security, Spring Boot, MySQL, Thymeleaf y las reglas del dominio funcionan juntos. Los sprints siguientes crecen sobre ese corte. Si el tiempo obliga a priorizar, los módulos P1 son los primeros en diferirse.
+
+### Sprint 1 — Primer corte vertical: de la admisión al historial
+
+Recorrido: login → buscar/crear paciente → registrar admisión → abrir internación → registrar evolución → egreso → consultar la internación en el historial del paciente.
 
 #### Backend
 
 - Configuración inicial de Spring Boot.
-- Organización de la estructura del proyecto.
-- Implementación de las entidades `Paciente` e `Internacion`.
+- Organización de la estructura del proyecto por módulo funcional.
+- Implementación de las entidades `Rol`, `Profesional`, `Paciente`, `AdmisionGuardia`, `Internacion`, `EquipoTratante`, `Evolucion` y `Egreso`.
 - Implementación de repositorios, servicios y controladores.
-- Desarrollo de las operaciones para registrar y consultar pacientes e internaciones.
+- Reglas de dominio: solo se abre una internación si la admisión decidió internar; solo los integrantes del equipo tratante escriben sobre su internación; el tipo de evolución coincide con el rol del autor.
+- Egreso único por internación, registrado junto con el cambio de estado en una sola transacción.
 
 #### Base de datos
 
 - Configuración de MySQL.
-- Creación de las tablas correspondientes a pacientes e internaciones.
-- Definición de las relaciones entre ambas entidades.
+- Creación de las tablas del recorrido principal.
+- Definición de las relaciones, claves únicas y restricciones.
 
 #### Frontend
 
 - Estructura inicial de las vistas utilizando HTML, CSS, Tailwind CSS y Thymeleaf.
 - Implementación del inicio de sesión.
-- Pantallas para registrar y consultar pacientes.
-- Pantallas para abrir y consultar internaciones.
+- Pantallas para buscar y registrar pacientes y registrar la admisión de guardia.
+- Pantallas para abrir y consultar internaciones, registrar evoluciones y registrar el egreso.
+- Pantalla para consultar el historial de admisiones e internaciones de un paciente.
 
 #### Seguridad y testing
 
 - Configuración inicial de Spring Security.
-- Implementación de la autenticación de usuarios.
-- Pruebas de registro, consulta y persistencia de pacientes e internaciones.
+- Implementación de la autenticación de usuarios y de los permisos por rol.
+- Registro del autor y fecha/hora de las evoluciones.
+- Pruebas del recorrido completo y de la atomicidad del egreso.
 
-### Sprint 2 — Evolución y Tratamiento
+### Sprint 2 — Diagnóstico y tratamiento
 
 #### Backend
 
-- Implementación de las entidades `Profesional`, `Evolucion` y `Medicacion`.
+- Implementación de la entidad `Diagnostico`, con versionado y motivo de corrección.
+- Control de concurrencia en la corrección de diagnósticos: invalidar el anterior y crear el nuevo en una misma transacción.
+- Implementación de las entidades `IndicacionMedica` y `AdministracionMedicacion` (P1), con modificación y suspensión versionadas.
 - Implementación de repositorios, servicios y controladores correspondientes.
-- Definición de las relaciones entre internaciones, profesionales, evoluciones y medicaciones.
-- Implementación de las reglas de negocio para el registro de evoluciones y tratamientos.
 
 #### Base de datos
 
@@ -183,37 +213,33 @@ El proyecto se gestionará mediante Scrum, dividiendo el desarrollo en distintos
 
 #### Frontend
 
-- Implementación de las vistas para registrar y consultar evoluciones.
-- Implementación de las vistas para gestionar medicación.
+- Implementación de las vistas para registrar y consultar diagnósticos.
+- Implementación de las vistas para gestionar medicación (P1).
 - Integración de las nuevas funcionalidades con las desarrolladas en el Sprint 1.
 
 #### Seguridad y testing
 
-- Configuración de permisos según el rol del profesional.
-- Registro del autor y fecha/hora de las evoluciones.
-- Pruebas de las nuevas funcionalidades y su integración con las existentes.
+- Ajuste de permisos según el rol del profesional.
+- Pruebas de versionado y de modificaciones concurrentes.
 
-### Sprint 3 — Historial, Egreso y Auditoría
+### Sprint 3 — Módulos complementarios y cierre
 
 #### Backend
 
-- Implementación de las funcionalidades para consultar antecedentes e internaciones anteriores.
-- Desarrollo del proceso de egreso.
-- Implementación de los registros de auditoría.
-- Incorporación de los mecanismos necesarios para preservar la trazabilidad de las modificaciones.
+- Implementación del permiso de salida (P1), con quién solicita y quién autoriza o deniega.
+- Implementación del circuito de consulta a la guardia (P1), con su ciclo solicitada/resuelta.
+- Implementación de la bitácora de auditoría (P1).
 - Integración de las nuevas funcionalidades con las desarrolladas anteriormente.
 
 #### Base de datos
 
-- Incorporación de las entidades y relaciones necesarias para antecedentes, egresos y auditoría.
-- Implementación de los campos necesarios para registrar fecha, hora y usuario asociado a las operaciones.
+- Incorporación de las tablas de permisos, consultas a la guardia y auditoría.
 - Revisión de la integridad de las relaciones entre las entidades.
 
 #### Frontend
 
-- Implementación de las vistas para consultar antecedentes e internaciones anteriores.
-- Implementación de la pantalla para registrar el egreso.
-- Visualización de la información histórica y de las acciones registradas.
+- Implementación de las vistas para permisos de salida y consultas a la guardia.
+- Visualización de las acciones registradas.
 
 #### Seguridad y testing
 
@@ -238,26 +264,30 @@ El proyecto se gestionará mediante Scrum, dividiendo el desarrollo en distintos
     │    Guardia    │
     └───────┬───────┘
             ↓
-    ┌───────────────┐
-    │  Internación  │
-    │    Pabellón   │
-    └───────┬───────┘
-            ↓
-    ┌───────────────┐
-    │   Evolución   │
-    │  Tratamiento  │
-    │  Enfermería   │
-    └───────┬───────┘
-            ↓
-    ┌───────────────┐
-    │   Medicación  │
-    └───────┬───────┘
-            ↓
-    ┌───────────────┐
-    │     Egreso    │
-    └───────┬───────┘
+      ¿Se interna?
+       │         │
+      No         Sí
+       │         ↓
+       │  ┌───────────────┐
+       │  │  Internación  │
+       │  │    Pabellón   │
+       │  └───────┬───────┘
+       │          ↓
+       │  ┌───────────────┐
+       │  │   Evolución   │
+       │  │ del equipo y  │
+       │  │ de enfermería │
+       │  └───────┬───────┘
+       │          ↓
+       │  ┌───────────────┐
+       │  │     Egreso    │
+       │  └───────┬───────┘
+       │          │
+       └────┬─────┘
             ↓
     ┌───────────────┐
     │    Consulta   │
     │   Histórica   │
     └───────────────┘
+
+La medicación, los permisos de salida y la consulta a la guardia (P1) se suman sobre este recorrido durante la internación.
